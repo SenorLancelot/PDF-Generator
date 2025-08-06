@@ -1,0 +1,173 @@
+version: '3.8'
+
+services:
+  # Production Redis with persistence and clustering support
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru --save 60 1000
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+        reservations:
+          memory: 512M
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # Load Balancer for API (nginx)
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./ssl:/etc/nginx/ssl:ro
+      - shared_output:/var/www/files:ro  # Serve static files
+    depends_on:
+      - pdf-api
+    restart: unless-stopped
+
+  # API Service - Multiple instances behind load balancer
+  pdf-api:
+    build:
+      context: .
+      target: api
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - FLASK_HOST=0.0.0.0
+      - FLASK_PORT=5000
+      - LOG_LEVEL=WARNING
+      - SERVICE_TYPE=api
+      - FILE_BASE_URL=https://your-domain.com/files
+    volumes:
+      - ./logs:/app/logs
+      - ./templates:/app/templates
+      - shared_output:/app/output
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    deploy:
+      replicas: 2  # Scale API instances
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.5'
+        reservations:
+          memory: 256M
+          cpus: '0.25'
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # High-Performance PDF Workers - Scale these based on load
+  celery-worker-pdf:
+    build:
+      context: .
+      target: worker
+    command: celery -A tasks.celery_app worker --loglevel=warning --queues=pdf_generation --concurrency=1 --prefetch-multiplier=1 --max-tasks-per-child=100
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - LOG_LEVEL=WARNING
+      - SERVICE_TYPE=worker
+      - WORKER_TYPE=pdf_generation
+      - C_FORCE_ROOT=1
+    volumes:
+      - shared_output:/app/output
+      - ./logs:/app/logs
+      - ./templates:/app/templates
+      - ./temp:/app/temp
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    deploy:
+      replicas: 4  # Start with 4 PDF workers - scale as needed
+      resources:
+        limits:
+          memory: 2G
+          cpus: '1.0'
+        reservations:
+          memory: 1G
+          cpus: '0.5'
+    healthcheck:
+      test: ["CMD", "celery", "-A", "tasks.celery_app", "inspect", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Cleanup Workers - Separate queue for maintenance tasks
+  celery-worker-cleanup:
+    build:
+      context: .
+      target: worker
+    command: celery -A tasks.celery_app worker --loglevel=warning --queues=cleanup --concurrency=2 --prefetch-multiplier=1
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - LOG_LEVEL=WARNING
+      - SERVICE_TYPE=worker
+      - WORKER_TYPE=cleanup
+    volumes:
+      - shared_output:/app/output
+      - ./logs:/app/logs
+      - ./temp:/app/temp
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.25'
+        reservations:
+          memory: 128M
+          cpus: '0.1'
+
+  # Task Scheduler
+  celery-beat:
+    build:
+      context: .
+      target: scheduler
+    command: celery -A tasks.celery_app beat --loglevel=warning
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - LOG_LEVEL=WARNING
+      - SERVICE_TYPE=scheduler
+    volumes:
+      - ./logs:/app/logs
+      - beat_schedule:/app/celerybeat-schedule
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          memory: 128M
+          cpus: '0.1'
+        reservations:
+          memory: 64M
+          cpus: '0.05'
+
+volumes:
+  redis_data:
+  shared_output:
+  beat_schedule:
+
+networks:
+  default:
+    driver: bridge
